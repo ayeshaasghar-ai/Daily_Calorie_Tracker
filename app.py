@@ -32,6 +32,8 @@ GOALS = ["Maintain weight", "Gradual loss", "Gradual gain"]
 MIN_KCAL = {"Female": 1200, "Male": 1500}  # safe daily minimum, never go below
 MACRO_SPLIT = {"p": 0.20, "c": 0.50, "f": 0.30}  # share of calories
 KCAL_PER_G = {"p": 4, "c": 4, "f": 9}
+AI_LIMIT_PER_USER = 5   # free AI requests per profile per day
+AI_LIMIT_GLOBAL = 200   # safety cap for all visitors together per day (protects the shared Groq key)
 
 BLOCKED_MSG = (
     "Calorie targets are not given for people under 18, or during pregnancy or "
@@ -137,7 +139,7 @@ def user_file(name: str) -> Path:
 
 
 def new_data() -> dict:
-    return {"profile": {}, "custom_foods": [], "log": {}}
+    return {"profile": {}, "custom_foods": [], "log": {}, "ai_usage": {}}
 
 
 def load_data(path: Path) -> dict:
@@ -220,6 +222,45 @@ def current_target():
 # ----------------------------------------------------------------------------
 # Groq AI helper
 # ----------------------------------------------------------------------------
+@st.cache_resource
+def global_ai_counter() -> dict:
+    """Shared by every visitor while the app is running."""
+    return {"day": "", "count": 0}
+
+
+def today_ai_usage() -> dict:
+    today = date.today().isoformat()
+    usage = st.session_state.data.setdefault("ai_usage", {})
+    if usage.get("day") != today:
+        usage.clear()
+        usage.update(day=today, count=0)
+    return usage
+
+
+def ai_left() -> int:
+    return max(AI_LIMIT_PER_USER - today_ai_usage()["count"], 0)
+
+
+def check_ai_limits():
+    """Returns an error message if the daily limit is reached, else None."""
+    today = date.today().isoformat()
+    shared = global_ai_counter()
+    if shared["day"] != today:
+        shared.update(day=today, count=0)
+    if ai_left() == 0:
+        return (f"You have used your {AI_LIMIT_PER_USER} free AI requests for today. "
+                "They reset tomorrow, and everything else in the app still works.")
+    if shared["count"] >= AI_LIMIT_GLOBAL:
+        return "The free AI has reached its daily limit for all users. Please try again tomorrow."
+    return None
+
+
+def record_ai_use() -> None:
+    today_ai_usage()["count"] += 1
+    global_ai_counter()["count"] += 1
+    save()
+
+
 def groq_chat(system: str, user: str, json_mode: bool = False):
     """Returns (text, error). Never raises."""
     try:
@@ -228,6 +269,9 @@ def groq_chat(system: str, user: str, json_mode: bool = False):
         key = os.environ.get("GROQ_API_KEY")
     if not key:
         return None, "AI is off. Add GROQ_API_KEY in the app's Secrets to switch it on."
+    limit_message = check_ai_limits()
+    if limit_message:
+        return None, limit_message
     try:
         extra = {"response_format": {"type": "json_object"}} if json_mode else {}
         reply = Groq(api_key=key).chat.completions.create(
@@ -237,6 +281,7 @@ def groq_chat(system: str, user: str, json_mode: bool = False):
             max_tokens=400,
             **extra,
         )
+        record_ai_use()  # only successful requests are counted
         return reply.choices[0].message.content, None
     except Exception as exc:  # network, quota, model name, etc.
         return None, f"The AI request did not work: {exc}"
@@ -361,6 +406,7 @@ def dashboard_tab(day: date) -> None:
             with st.spinner("Thinking..."):
                 text, err = groq_chat(TIP_SYSTEM, prompt)
             st.warning(err) if err else st.info(text)
+        st.caption(f"AI requests left today: {ai_left()}")
 
 
 def log_tab(day: date) -> None:
@@ -417,6 +463,7 @@ def foods_tab() -> None:
     st.text_input("Food name", key="cf_name", placeholder="e.g. Mummy's aloo keema")
     st.text_input("Portion", key="cf_portion", placeholder="e.g. 1 katori")
     st.button("✨ Estimate with AI", on_click=ai_estimate)
+    st.caption(f"AI requests left today: {ai_left()}")
     c1, c2 = st.columns(2)
     c1.number_input("Grams (or ml) per portion", 1.0, 2000.0, step=10.0, key="cf_grams")
     c2.number_input("Calories (kcal)", 0.0, 3000.0, step=10.0, key="cf_kcal")
@@ -517,8 +564,9 @@ def backup_ui() -> None:
         if upload and st.button("Restore"):
             try:
                 data = json.load(upload)
-                if not all(k in data for k in new_data()):
+                if not all(k in data for k in ("profile", "custom_foods", "log")):
                     raise ValueError("missing keys")
+                data["ai_usage"] = st.session_state.data.get("ai_usage", {})  # keep today's AI count
                 st.session_state.data = data
                 save()
                 flash("success", "Backup restored.")
